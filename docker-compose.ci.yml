@@ -1,0 +1,23 @@
+# CI 专用 Compose 覆盖：Docker Hub 的 minio/minio 镜像已不可匿名拉取，
+# 使用兼容 MinIO S3 API、数据格式与 /minio/health/live 路由的社区维护镜像。
+services:
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+    command: server /minio_data --address 0.0.0.0:9000 --console-address 0.0.0.0:9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
+
+  # CI 代码固定且由测试进程与容器共用挂载目录；关闭开发热重载，避免文件监听重启
+  # 打断正在执行的 HTTP/SSE 集成测试。
+  api:
+    command: uv run --no-sync --no-dev uvicorn server.main:app --host 0.0.0.0 --port 5050 --timeout-graceful-shutdown 5
+
+  worker:
+    command: uv run --no-sync --no-dev python -m server.worker_main
+
+  # GHCR 是 All-in-One Sandbox 官方公开镜像仓库；Volcengine 北京镜像在 GitHub-hosted runner
+  # 上偶发不可达，CI 固定使用同一 1.11.0 版本的 GHCR 镜像。
+  sandbox-provisioner:
+    environment:
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-ghcr.io/agent-infra/sandbox:1.11.0}
