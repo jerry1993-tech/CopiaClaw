@@ -19,6 +19,11 @@ EXPECTED_TOOL_CALL_ID = "call-preloaded-tool"
 EXPECTED_TOOL_RESULT_MARKER = "已将交付物展示给用户"
 BLOCK_BEFORE_RESPONSE_MARKER = "DETERMINISTIC_BLOCK_BEFORE_RESPONSE"
 TOOL_ERROR_MARKER = "DETERMINISTIC_TOOL_ERROR"
+INVALID_TOOL_CALL_MARKER = "DETERMINISTIC_INVALID_TOOL_CALL"
+INVALID_TOOL_CALL_ALWAYS_MARKER = "DETERMINISTIC_INVALID_TOOL_CALL_ALWAYS"
+INVALID_TOOL_CALL_RECOVERED_OUTPUT = "DETERMINISTIC_INVALID_TOOL_CALL_RECOVERED"
+INVALID_TOOL_CALL_ID = "call-invalid-tool-call"
+INVALID_TOOL_CALL_PREAMBLE = "我通过联网搜索为您核实当前行长人选。"
 LARGE_TOOL_RESULT_MARKER = "DETERMINISTIC_LARGE_TOOL_RESULT"
 LARGE_TOOL_CALL_ID = "call-large-tool-result"
 LARGE_TOOL_RESULT_LINES = 10_000  # 约 48KB 输出，超过默认 8K token 驱逐阈值（4 chars/token）
@@ -111,6 +116,72 @@ def _stream_payloads(model: str, messages: list[dict]) -> list[dict]:
                 **common,
                 "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+            },
+        ]
+
+    if INVALID_TOOL_CALL_MARKER in serialized_messages:
+        user_message_count = sum(
+            1 for message in messages if isinstance(message, dict) and message.get("role") == "user"
+        )
+        if INVALID_TOOL_CALL_ALWAYS_MARKER not in serialized_messages and user_message_count >= 2:
+            return [
+                {
+                    **common,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "content": INVALID_TOOL_CALL_RECOVERED_OUTPUT,
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    **common,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 4, "total_tokens": 12},
+                },
+            ]
+        return [
+            {
+                **common,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": INVALID_TOOL_CALL_PREAMBLE},
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                **common,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": INVALID_TOOL_CALL_ID,
+                                    "type": "function",
+                                    "function": {
+                                        "name": EXPECTED_PRELOADED_TOOL,
+                                        "arguments": '{"filepaths": []: "invalid"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            },
+            {
+                **common,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
             },
         ]
 

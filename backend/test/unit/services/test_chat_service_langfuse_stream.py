@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain.messages import AIMessageChunk, HumanMessage
 
+from copiaclaw.agents.middlewares.invalid_tool_call import InvalidToolCallError
 from copiaclaw.services import chat_service as svc
 from copiaclaw.services.input_message_service import build_chat_input_message
 
@@ -823,6 +824,103 @@ async def test_stream_agent_chat_partial_failure_preserves_trace_info(
     }
     assert chunks[-1]["status"] == "error"
     assert chunks[-1]["error_type"] == "unexpected_error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["chat", "resume"])
+async def test_invalid_tool_call_emits_warning_and_fails_without_persisting_unverified_claim(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+):
+    """非法工具调用重试时发 warning；耗尽后以 invalid_tool_call 失败，且不把未证实文本保存为最终回答。"""
+    calls: dict[str, object] = {}
+    issues = [
+        {
+            "id": "call_bad",
+            "name": "web_search",
+            "error": "Failed to parse tool call arguments as JSON",
+            "args_preview": '{"query": "北京银行 行长 现任": "北京银行 行长 现任 2025"}',
+            "type": "invalid_tool_call",
+        }
+    ]
+
+    class FakeAgent:
+        """发出非法工具调用事件与未证实文本后抛出显式错误。"""
+        context_schema = _FakeContext
+
+        async def stream_messages_with_state(self, messages, input_context=None, **kwargs):
+            """先产出自定义 warning 与部分文本，再以 InvalidToolCallError 结束。"""
+            del messages, input_context, kwargs
+            yield "custom", {
+                "type": "copiaclaw.invalid_tool_call",
+                "status": "retrying",
+                "attempt": 1,
+                "max_attempts": 3,
+                "issues": issues,
+            }
+            yield "messages", (
+                AIMessageChunk(content="我通过联网搜索为您核实当前行长人选。"),
+                {"node": "llm"},
+            )
+            raise InvalidToolCallError(attempts=2, issues=issues)
+
+        stream_resume_with_state = stream_messages_with_state
+
+    @asynccontextmanager
+    async def fake_session_context():
+        """提供隔离内存会话上下文的异步上下文管理器。"""
+        yield _FakeSession()
+
+    async def fake_save_partial_message(_conv_repo, thread_id, **kwargs):
+        """记录失败消息保存参数，确认未携带未证实部分文本。"""
+        calls["partial"] = {"thread_id": thread_id, **kwargs}
+
+    _patch_stream_scaffolding(
+        monkeypatch,
+        agent=FakeAgent(),
+        build_run_context=lambda **_kwargs: SimpleNamespace(
+            callbacks=[],
+            metadata={},
+            tags=[],
+            trace_id="trace-invalid-tool",
+        ),
+        get_trace_info=lambda _run_context: {"langfuse_trace_id": "trace-invalid-tool"},
+    )
+    monkeypatch.setattr(svc.pg_manager, "get_async_session_context", fake_session_context)
+    monkeypatch.setattr(svc, "save_partial_message", fake_save_partial_message)
+
+    kwargs = dict(
+        thread_id="thread-invalid-tool",
+        meta={"request_id": "req-invalid-tool", "run_id": "run-invalid-tool"},
+        current_user=SimpleNamespace(id=1, uid="user-1", role="user", department_id="dept-1"),
+        db=_FakeSession(),
+    )
+    stream = (
+        svc.stream_agent_chat(
+            **kwargs,
+            agent_slug="test-agent",
+            input_message=build_chat_input_message("北京银行的行长是谁现在？"),
+        )
+        if mode == "chat"
+        else svc.stream_agent_resume(**kwargs, resume_input={})
+    )
+    chunks = [json.loads(chunk.decode("utf-8")) async for chunk in stream]
+
+    warnings = [chunk for chunk in chunks if chunk.get("status") == "warning"]
+    assert len(warnings) == 1
+    assert "web_search" in warnings[0]["message"]
+    assert "正在重试 1/3" in warnings[0]["message"]
+    assert warnings[0]["invalid_tool_call"]["issues"] == issues
+
+    assert calls["partial"]["error_type"] == "invalid_tool_call"
+    assert "web_search" in calls["partial"]["error_message"]
+    assert calls["partial"].get("full_msg") is None
+    assert "我通过联网搜索" not in json.dumps(calls["partial"], ensure_ascii=False)
+    assert all(chunk.get("status") != "finished" for chunk in chunks)
+    assert chunks[-1]["status"] == "error"
+    assert chunks[-1]["error_type"] == "invalid_tool_call"
+    assert "web_search" in chunks[-1]["error_message"]
+    assert chunks[-1]["message"] == chunks[-1]["error_message"]
 
 
 @pytest.mark.asyncio

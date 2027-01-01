@@ -260,6 +260,7 @@ def _compact_stream_chunk(chunk: dict) -> dict:
             "source",
             "agent_state",
             "compression",
+            "invalid_tool_call",
         )
         if chunk.get(key) is not None and chunk.get(key) != ""
     }

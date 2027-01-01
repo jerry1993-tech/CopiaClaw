@@ -126,6 +126,16 @@ class ModelMessageAuditCollector:
         )
         usage = message.get("usage") if isinstance(message.get("usage"), dict) else None
         tool_calls = [block for block in operation.content_blocks if block.get("type") == "tool_call"]
+        invalid_tool_calls = [block for block in operation.content_blocks if block.get("type") == "invalid_tool_call"]
+        metadata = {
+            "namespace": namespace,
+            "content": operation.content_blocks,
+            "tool_calls": tool_calls,
+            "finished_sequence": self._sequence(stream_event),
+            "finish_metadata": dict(message.get("metadata") or {}),
+        }
+        if invalid_tool_calls:
+            metadata["invalid_tool_calls"] = invalid_tool_calls
 
         async with pg_manager.get_async_session_context() as db:
             await ModelMessageAuditRepository(db).finish(
@@ -138,13 +148,7 @@ class ModelMessageAuditCollector:
                 finished_at=finished_at,
                 duration_ms=duration_ms,
                 usage=usage,
-                metadata={
-                    "namespace": namespace,
-                    "content": operation.content_blocks,
-                    "tool_calls": tool_calls,
-                    "finished_sequence": self._sequence(stream_event),
-                    "finish_metadata": dict(message.get("metadata") or {}),
-                },
+                metadata=metadata,
             )
         self._operations.pop(key, None)
 

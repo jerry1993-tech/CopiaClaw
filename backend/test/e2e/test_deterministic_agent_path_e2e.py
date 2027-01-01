@@ -12,7 +12,7 @@ import uuid
 import asyncpg
 import httpx
 import pytest
-from e2e_helpers import cancel_run, consume_events, delete_agent, postgres_dsn, wait_for_run
+from e2e_helpers import cancel_run, consume_events, delete_agent, iter_sse, postgres_dsn, wait_for_run
 from copiaclaw.agents.backends.sandbox import ProvisionerSandboxBackend, get_sandbox_provider
 from copiaclaw.agents.context import DEFAULT_TOOL_RESULT_EVICTION_K_TOKENS
 from copiaclaw.config import get_skill_projection_dir
@@ -29,6 +29,10 @@ EXPECTED_TOOL_CALL_ID = "call-preloaded-tool"
 EXPECTED_TOOL_RESULT_MARKER = "已将交付物展示给用户"
 BLOCK_BEFORE_RESPONSE_MARKER = "DETERMINISTIC_BLOCK_BEFORE_RESPONSE"
 TOOL_ERROR_MARKER = "DETERMINISTIC_TOOL_ERROR"
+INVALID_TOOL_CALL_MARKER = "DETERMINISTIC_INVALID_TOOL_CALL"
+INVALID_TOOL_CALL_ALWAYS_MARKER = "DETERMINISTIC_INVALID_TOOL_CALL_ALWAYS"
+INVALID_TOOL_CALL_RECOVERED_OUTPUT = "DETERMINISTIC_INVALID_TOOL_CALL_RECOVERED"
+INVALID_TOOL_CALL_PREAMBLE = "我通过联网搜索为您核实当前行长人选。"
 LARGE_TOOL_RESULT_MARKER = "DETERMINISTIC_LARGE_TOOL_RESULT"
 LARGE_TOOL_CALL_ID = "call-large-tool-result"
 PROVIDER_ID = "ci-replay"
@@ -1257,6 +1261,296 @@ async def test_attachment_is_written_to_user_workspace_workdir_and_survives_runt
                 get_sandbox_provider().release(thread_id, uid=uid, workdir_path=workdir_path)
             except Exception:
                 pass
+            thread_delete = await e2e_client.delete(f"/api/chat/thread/{thread_id}", headers=e2e_headers)
+            assert thread_delete.status_code in {200, 404}, thread_delete.text
+        if agent_slug:
+            await delete_agent(e2e_client, e2e_headers, agent_slug)
+        await _delete_provider(e2e_client, e2e_headers)
+
+
+def _json_metadata(value: object) -> dict:
+    """把数据库 JSON/文本 metadata 统一解析为字典。"""
+    if isinstance(value, str):
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    return value if isinstance(value, dict) else {}
+
+
+async def _create_deterministic_thread(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    *,
+    agent_slug: str,
+    suffix: str,
+) -> str:
+    """为非法工具调用 E2E 创建带测试标记的线程并返回 thread_id。"""
+    response = await client.post(
+        "/api/chat/thread",
+        json={
+            "agent_id": agent_slug,
+            "title": make_test_conversation_title(suffix),
+            "metadata": make_test_conversation_metadata(suffix, e2e=True),
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    return str(payload.get("thread_id") or payload["id"])
+
+
+async def _submit_deterministic_run(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    *,
+    agent_slug: str,
+    thread_id: str,
+    prefix: str,
+) -> str:
+    """提交普通 Agent Run 并返回 run_id。"""
+    response = await client.post(
+        "/api/agent/runs",
+        json={
+            "agent_slug": agent_slug,
+            "thread_id": thread_id,
+            "query": f"只输出 {EXPECTED_OUTPUT}",
+            "meta": {"request_id": f"{prefix}-{uuid.uuid4()}"},
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return str(response.json()["run_id"])
+
+
+async def _consume_invalid_tool_call_events(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    run_id: str,
+) -> tuple[list[dict], list[dict], str]:
+    """消费 SSE 直到 end，返回 warning chunk、error chunk 与终态状态。"""
+    warnings: list[dict] = []
+    errors: list[dict] = []
+    terminal_status = ""
+
+    async def consume() -> None:
+        """收集非法工具调用 warning/error 事件并在 end 事件停止。"""
+        nonlocal terminal_status
+        async for event, envelope in iter_sse(client, headers, run_id):
+            payload = envelope.get("payload") or {}
+            if event == "custom" and payload.get("name") == "copiaclaw.warning":
+                chunk = payload.get("chunk") if isinstance(payload.get("chunk"), dict) else {}
+                if isinstance(chunk.get("invalid_tool_call"), dict):
+                    warnings.append(chunk)
+            if event == "error":
+                errors.append(payload.get("chunk") if isinstance(payload.get("chunk"), dict) else payload)
+            if event == "end":
+                terminal_status = str(payload.get("status") or "")
+                return
+
+    await asyncio.wait_for(consume(), timeout=240)
+    return warnings, errors, terminal_status
+
+
+async def test_invalid_tool_call_retry_recovers_and_is_observable(
+    e2e_client: httpx.AsyncClient,
+    e2e_headers: dict[str, str],
+) -> None:
+    """非法工具调用触发真实重试；SSE 暴露 warning，最终输出仅保留重写后的诚实结果。"""
+    me_response = await e2e_client.get("/api/auth/me", headers=e2e_headers)
+    assert me_response.status_code == 200, me_response.text
+    uid = str(me_response.json()["uid"])
+
+    await _create_provider(e2e_client, e2e_headers)
+    agent_slug: str | None = None
+    thread_id: str | None = None
+    run_id: str | None = None
+    run_completed = False
+    try:
+        agent_slug = await _create_agent(
+            e2e_client,
+            e2e_headers,
+            uid,
+            system_prompt_suffix=INVALID_TOOL_CALL_MARKER,
+        )
+        thread_id = await _create_deterministic_thread(
+            e2e_client,
+            e2e_headers,
+            agent_slug=agent_slug,
+            suffix="invalid-tool-call-retry",
+        )
+        run_id = await _submit_deterministic_run(
+            e2e_client,
+            e2e_headers,
+            agent_slug=agent_slug,
+            thread_id=thread_id,
+            prefix="invalid-tool-call-retry",
+        )
+
+        warnings, errors, terminal_status = await _consume_invalid_tool_call_events(
+            e2e_client, e2e_headers, run_id
+        )
+        assert errors == []
+        assert terminal_status == "completed"
+        assert len(warnings) == 1, warnings
+        warning = warnings[0]
+        assert "正在重试" in str(warning.get("message") or "")
+        assert warning["invalid_tool_call"]["issues"][0]["name"] == EXPECTED_PRELOADED_TOOL
+        assert warning["invalid_tool_call"]["issues"][0]["type"] == "invalid_tool_call"
+
+        run = await wait_for_run(e2e_client, e2e_headers, run_id)
+        assert run["status"] == "completed", run
+        run_completed = True
+
+        result = await e2e_client.get(f"/api/agent/runs/{run_id}/result", headers=e2e_headers)
+        assert result.status_code == 200, result.text
+        assert result.json()["output"] == INVALID_TOOL_CALL_RECOVERED_OUTPUT
+        assert INVALID_TOOL_CALL_PREAMBLE not in str(result.json()["output"])
+
+        conn = await asyncpg.connect(postgres_dsn())
+        try:
+            rows = await conn.fetch(
+                """
+                SELECT id, message_type, operation_id, sequence, execution_status, extra_metadata, content
+                FROM messages
+                WHERE run_id = $1 AND role = 'assistant'
+                ORDER BY sequence NULLS LAST, id
+                """,
+                run_id,
+            )
+            tool_call_count = await conn.fetchval(
+                """
+                SELECT count(*)
+                FROM tool_calls tc JOIN messages m ON m.id = tc.message_id
+                WHERE m.run_id = $1
+                """,
+                run_id,
+            )
+        finally:
+            await conn.close()
+
+        assert len(rows) == 2, [dict(row) for row in rows]
+        invalid_audits = [
+            (row, _json_metadata(row["extra_metadata"]))
+            for row in rows
+            if _json_metadata(row["extra_metadata"]).get("invalid_tool_calls")
+        ]
+        assert len(invalid_audits) == 1, [dict(row) for row in rows]
+        invalid_row, invalid_metadata = invalid_audits[0]
+        assert invalid_row["message_type"] == "model_audit"
+        assert invalid_row["execution_status"] == "completed"
+        assert invalid_metadata["invalid_tool_calls"][0]["name"] == EXPECTED_PRELOADED_TOOL
+        assert invalid_metadata["invalid_tool_calls"][0]["error"] == "Failed to parse tool call arguments as JSON"
+        assert rows[-1]["message_type"] == "text"
+        assert rows[-1]["content"] == INVALID_TOOL_CALL_RECOVERED_OUTPUT
+        assert INVALID_TOOL_CALL_PREAMBLE not in str(rows[-1]["content"] or "")
+        assert tool_call_count == 0
+    finally:
+        if run_id and not run_completed:
+            await cancel_run(e2e_client, e2e_headers, run_id)
+        if thread_id:
+            thread_delete = await e2e_client.delete(f"/api/chat/thread/{thread_id}", headers=e2e_headers)
+            assert thread_delete.status_code in {200, 404}, thread_delete.text
+        if agent_slug:
+            await delete_agent(e2e_client, e2e_headers, agent_slug)
+        await _delete_provider(e2e_client, e2e_headers)
+
+
+async def test_invalid_tool_call_exhaustion_fails_run_explicitly(
+    e2e_client: httpx.AsyncClient,
+    e2e_headers: dict[str, str],
+) -> None:
+    """非法工具调用重试耗尽时 Run 必须以 invalid_tool_call 失败，且不保存未证实文本。"""
+    me_response = await e2e_client.get("/api/auth/me", headers=e2e_headers)
+    assert me_response.status_code == 200, me_response.text
+    uid = str(me_response.json()["uid"])
+
+    await _create_provider(e2e_client, e2e_headers)
+    agent_slug: str | None = None
+    thread_id: str | None = None
+    run_id: str | None = None
+    try:
+        agent_slug = await _create_agent(
+            e2e_client,
+            e2e_headers,
+            uid,
+            system_prompt_suffix=INVALID_TOOL_CALL_ALWAYS_MARKER,
+        )
+        thread_id = await _create_deterministic_thread(
+            e2e_client,
+            e2e_headers,
+            agent_slug=agent_slug,
+            suffix="invalid-tool-call-exhausted",
+        )
+        run_id = await _submit_deterministic_run(
+            e2e_client,
+            e2e_headers,
+            agent_slug=agent_slug,
+            thread_id=thread_id,
+            prefix="invalid-tool-call-exhausted",
+        )
+
+        warnings, errors, terminal_status = await _consume_invalid_tool_call_events(
+            e2e_client, e2e_headers, run_id
+        )
+        assert terminal_status == "failed"
+        assert len(warnings) == 2, warnings
+        assert len(errors) == 1, errors
+        assert errors[0]["error_type"] == "invalid_tool_call"
+        assert EXPECTED_PRELOADED_TOOL in str(errors[0]["error_message"] or "")
+
+        run = await wait_for_run(e2e_client, e2e_headers, run_id)
+        assert run["status"] == "failed", run
+        assert run["error_type"] == "invalid_tool_call", run
+        assert EXPECTED_PRELOADED_TOOL in str(run["error_message"] or "")
+
+        conn = await asyncpg.connect(postgres_dsn())
+        try:
+            run_row = await conn.fetchrow(
+                "SELECT status, error_type, error_message, output_message_id FROM agent_runs WHERE id = $1",
+                run_id,
+            )
+            output_row = await conn.fetchrow(
+                """
+                SELECT message_type, content, extra_metadata
+                FROM messages
+                WHERE id = $1 AND run_id = $2
+                """,
+                run_row["output_message_id"],
+                run_id,
+            )
+            audit_rows = await conn.fetch(
+                """
+                SELECT message_type, extra_metadata
+                FROM messages
+                WHERE run_id = $1 AND role = 'assistant' AND operation_id IS NOT NULL
+                ORDER BY sequence NULLS LAST, id
+                """,
+                run_id,
+            )
+        finally:
+            await conn.close()
+
+        assert run_row["status"] == "failed"
+        assert run_row["error_type"] == "invalid_tool_call"
+        assert EXPECTED_PRELOADED_TOOL in str(run_row["error_message"] or "")
+        assert output_row is not None
+        assert output_row["message_type"] == "text"
+        assert (output_row["content"] or "") == ""
+        output_metadata = output_row["extra_metadata"]
+        if isinstance(output_metadata, str):
+            output_metadata = json.loads(output_metadata)
+        assert output_metadata["error_type"] == "invalid_tool_call"
+        assert INVALID_TOOL_CALL_PREAMBLE not in str(output_metadata)
+        assert len(audit_rows) == 3, [dict(row) for row in audit_rows]
+        assert all(row["message_type"] == "model_audit" for row in audit_rows)
+        for row in audit_rows:
+            audit_metadata = _json_metadata(row["extra_metadata"])
+            assert audit_metadata["invalid_tool_calls"], dict(row)
+            assert audit_metadata["invalid_tool_calls"][0]["name"] == EXPECTED_PRELOADED_TOOL
+            assert audit_metadata["invalid_tool_calls"][0]["error"] == "Failed to parse tool call arguments as JSON"
+    finally:
+        if run_id:
+            await cancel_run(e2e_client, e2e_headers, run_id)
+        if thread_id:
             thread_delete = await e2e_client.delete(f"/api/chat/thread/{thread_id}", headers=e2e_headers)
             assert thread_delete.status_code in {200, 404}, thread_delete.text
         if agent_slug:

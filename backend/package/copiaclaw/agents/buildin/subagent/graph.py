@@ -22,6 +22,7 @@ from copiaclaw.agents.context import (
 )
 from copiaclaw.agents.middlewares import (
     ImageInputCompatibilityMiddleware,
+    InvalidToolCallMiddleware,
     TokenUsageMiddleware,
     create_summary_middleware_from_context,
 )
@@ -113,6 +114,7 @@ async def _build_middlewares(context, backend, tool_approval_mode: str):
         TodoListMiddleware(system_prompt=TODO_MID_PROMPT),
         PatchToolCallsMiddleware(),
         _SubAgentToolFilterMiddleware(tool_approval_mode),
+        InvalidToolCallMiddleware(max_retries=getattr(context, "model_retry_times", 2)),
         ModelRetryMiddleware(),
         ImageInputCompatibilityMiddleware(),
         TokenUsageMiddleware(),

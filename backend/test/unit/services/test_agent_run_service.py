@@ -2354,10 +2354,24 @@ def test_validate_resume_input_accepts_only_approve_and_reject_decisions():
                 },
             },
         ),
+        (
+            "invalid_tool_call",
+            {
+                "status": "warning",
+                "message": "模型生成的工具调用参数异常（web_search），正在重试 1/2",
+                "invalid_tool_call": {
+                    "type": "copiaclaw.invalid_tool_call",
+                    "status": "retrying",
+                    "attempt": 1,
+                    "max_attempts": 2,
+                    "issues": [{"name": "web_search", "error": "Failed to parse tool call arguments as JSON"}],
+                },
+            },
+        ),
     ],
 )
 def test_compact_stream_chunk_retains_status_and_field(field: str, chunk: dict):
-    """验证压缩流 chunk 保留 status 与压缩或审批扩展字段。"""
+    """验证压缩流 chunk 保留 status 与压缩、审批或非法工具调用扩展字段。"""
     compact = agent_run_service._compact_stream_chunk(chunk)
 
     assert compact["status"] == chunk["status"]

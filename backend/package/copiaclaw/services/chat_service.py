@@ -22,6 +22,7 @@ from copiaclaw.agents.base import _json_safe
 from copiaclaw.agents.buildin import agent_manager
 from copiaclaw.agents.callbacks.model_request_timing import FirstModelRequestRecorder
 from copiaclaw.agents.context import build_agent_input_context, normalize_agent_context_config
+from copiaclaw.agents.middlewares.invalid_tool_call import InvalidToolCallError
 from copiaclaw.agents.state import AgentStatePayload
 from copiaclaw.models.utils import parse_assistant_message_body
 from copiaclaw.repositories.agent_repository import AgentRepository
@@ -418,6 +419,26 @@ def _context_compression_payload(payload: Any) -> dict | None:
     if isinstance(payload, dict) and payload.get("type") == "copiaclaw.context_compression":
         return payload
     return None
+
+
+def _invalid_tool_call_payload(payload: Any) -> dict | None:
+    """识别 ``copiaclaw.invalid_tool_call`` 自定义事件载荷，非目标类型返回 None。"""
+    if isinstance(payload, dict) and payload.get("type") == "copiaclaw.invalid_tool_call":
+        return payload
+    return None
+
+
+def _invalid_tool_call_warning(payload: dict[str, Any]) -> str | None:
+    """为正在重试的非法工具调用生成用户可见警告文本；非重试状态返回 None。"""
+    if payload.get("status") != "retrying":
+        return None
+    issues = payload.get("issues") if isinstance(payload.get("issues"), list) else []
+    names = sorted({str(item.get("name") or "工具") for item in issues if isinstance(item, dict)})
+    tool_text = "、".join(names) or "工具"
+    return (
+        f"模型生成的工具调用参数异常（{tool_text}），"
+        f"正在重试 {payload.get('attempt', 1)}/{payload.get('max_attempts', 1)}"
+    )
 
 
 def _stream_event_response(event: dict[str, Any]) -> str:
@@ -1327,6 +1348,16 @@ async def stream_agent_chat(
                     compression = _context_compression_payload(payload)
                     if compression is not None:
                         yield make_chunk(status="context_compression", compression=compression, meta=meta)
+                        continue
+                    invalid_tool_call = _invalid_tool_call_payload(payload)
+                    warning = _invalid_tool_call_warning(invalid_tool_call) if invalid_tool_call else None
+                    if warning:
+                        yield make_chunk(
+                            status="warning",
+                            message=warning,
+                            invalid_tool_call=invalid_tool_call,
+                            meta=meta,
+                        )
                     continue
 
                 if mode == "stream_event":
@@ -1436,6 +1467,32 @@ async def stream_agent_chat(
         logger.warning(f"Client disconnected, cancelling stream: {e}")
         await _persist_model_request_timing(model_request_recorder, meta)
         yield make_chunk(status="interrupted", message="对话已中断", meta=meta)
+
+    except InvalidToolCallError as e:
+        logger.error(f"Invalid tool call stopped run: run={meta.get('run_id')} request={meta.get('request_id')}: {e}")
+        error_msg = str(e)
+
+        async with pg_manager.get_async_session_context() as new_db:
+            new_conv_repo = ConversationRepository(new_db)
+            await save_partial_message(
+                new_conv_repo,
+                thread_id,
+                error_message=error_msg,
+                error_type=e.error_type,
+                trace_info=trace_info,
+                run_id=meta.get("run_id"),
+                request_id=meta.get("request_id"),
+                worker_id=meta.get("worker_id"),
+            )
+
+        await _persist_model_request_timing(model_request_recorder, meta)
+        yield make_chunk(
+            status="error",
+            error_type=e.error_type,
+            error_message=error_msg,
+            message=error_msg,
+            meta=meta,
+        )
 
     except Exception as e:
         logger.exception(f"Error streaming messages: {e}")
@@ -1611,6 +1668,16 @@ async def stream_agent_resume(
                     compression = _context_compression_payload(payload)
                     if compression is not None:
                         yield make_resume_chunk(status="context_compression", compression=compression, meta=meta)
+                        continue
+                    invalid_tool_call = _invalid_tool_call_payload(payload)
+                    warning = _invalid_tool_call_warning(invalid_tool_call) if invalid_tool_call else None
+                    if warning:
+                        yield make_resume_chunk(
+                            status="warning",
+                            message=warning,
+                            invalid_tool_call=invalid_tool_call,
+                            meta=meta,
+                        )
                     continue
 
                 if mode != "messages":
@@ -1701,6 +1768,34 @@ async def stream_agent_resume(
         logger.warning(f"Client disconnected during resume: {e}")
         await _persist_model_request_timing(model_request_recorder, meta)
         yield make_resume_chunk(status="interrupted", message="对话恢复已中断", meta=meta)
+
+    except InvalidToolCallError as e:
+        logger.error(
+            f"Invalid tool call stopped resume run: run={meta.get('run_id')} request={meta.get('request_id')}: {e}"
+        )
+        error_msg = str(e)
+
+        async with pg_manager.get_async_session_context() as new_db:
+            new_conv_repo = ConversationRepository(new_db)
+            await save_partial_message(
+                new_conv_repo,
+                thread_id,
+                error_message=error_msg,
+                error_type=e.error_type,
+                trace_info=trace_info,
+                run_id=meta.get("run_id"),
+                request_id=meta.get("request_id"),
+                worker_id=meta.get("worker_id"),
+            )
+
+        await _persist_model_request_timing(model_request_recorder, meta)
+        yield make_resume_chunk(
+            status="error",
+            error_type=e.error_type,
+            error_message=error_msg,
+            message=error_msg,
+            meta=meta,
+        )
 
     except Exception as e:
         logger.exception(f"Error during resume: {e}")

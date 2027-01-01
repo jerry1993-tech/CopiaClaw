@@ -243,3 +243,69 @@ async def test_active_lifecycle_rejects_replacement_operation_id(monkeypatch):
 
     with pytest.raises(ValueError, match="operation id"):
         await collector.consume({"event": "message-start", "role": "ai", "id": "message-2"}, metadata)
+
+
+@pytest.mark.asyncio
+async def test_collector_records_invalid_tool_call_blocks_in_audit_metadata(monkeypatch):
+    """模型审计 metadata 必须显式保留 invalid_tool_call 内容块，便于调试和指标核对。"""
+    db = _FakeDb()
+    finishes: list[dict] = []
+
+    @asynccontextmanager
+    async def session_context():
+        """提供 FakeDb 的异步会话上下文。"""
+        yield db
+
+    class FakeRepository:
+        """记录 finish 参数的仓储替身。"""
+
+        def __init__(self, _db):
+            """接收并忽略数据库会话。"""
+            pass
+
+        async def start(self, **_kwargs):
+            """返回占位消息与新建标记。"""
+            return SimpleNamespace(id=1), True
+
+        async def finish(self, **kwargs):
+            """记录 finish 参数并返回占位消息。"""
+            finishes.append(kwargs)
+            return SimpleNamespace(id=1)
+
+    monkeypatch.setattr(model_message_audit_service.pg_manager, "get_async_session_context", session_context)
+    monkeypatch.setattr(model_message_audit_service, "ModelMessageAuditRepository", FakeRepository)
+
+    collector = ModelMessageAuditCollector(
+        run_id="run-1",
+        request_id="request-1",
+        thread_id="thread-1",
+        worker_id="worker-1",
+    )
+    metadata = {
+        "run_id": "model-run-1",
+        "stream_event": {"seq": 1, "timestamp": 1_777_000_123_456},
+    }
+    invalid_block = {
+        "type": "invalid_tool_call",
+        "id": "call_bad",
+        "name": "web_search",
+        "args": '{"query": "北京银行 行长 现任": "北京银行 行长 现任 2025"}',
+        "error": "Failed to parse tool call arguments as JSON",
+    }
+    await collector.consume({"event": "message-start", "role": "ai", "id": "message-1"}, metadata)
+    await collector.consume(
+        {
+            "event": "content-block-finish",
+            "index": 0,
+            "content": invalid_block,
+        },
+        metadata,
+    )
+    await collector.consume(
+        {"event": "message-finish", "usage": {}},
+        {"run_id": "model-run-1", "stream_event": {"seq": 2, "timestamp": 1_777_000_123_789}},
+    )
+
+    finish_metadata = finishes[0]["metadata"]
+    assert finish_metadata["invalid_tool_calls"] == [invalid_block]
+    assert finish_metadata["content"] == [invalid_block]
