@@ -1,6 +1,6 @@
 # Web 约定
 
-本目录是 Vue 3 / Vite 前端。先阅读根 [AGENTS.md](../AGENTS.md)、[设计规范](../docs/develop-guides/design.md) 和 [ARCHITECTURE.md](../ARCHITECTURE.md)。
+本目录是 Vue 3 / Vite 前端。先阅读根 [AGENTS.md](../AGENTS.md) 和 [ARCHITECTURE.md](../ARCHITECTURE.md)。
 
 - API 调用统一放在 `src/apis`；组件不直接拼接普通 HTTP 请求。
 - 前端权限与路由守卫只提供体验约束，后端始终执行最终授权。
